@@ -8,6 +8,12 @@
 - Added a unified, permission-aware admin sidebar that shows only the Users and Stats sections each admin can access.
 - Polished admin stats summary cards with bottom-aligned, animated count-up values.
 
+## v0.2.11 - Dec 21, 2026
+
+### Fixed
+
+- Fixed X and FixupX video imports so they save as animated WebP instead of failing or saving a still thumbnail.
+
 ## v0.2.10 - Jul 17, 2026
 
 ### Added

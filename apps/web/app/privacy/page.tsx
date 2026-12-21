@@ -5,7 +5,7 @@ export default function PrivacyPage() {
     <LegalPage
       title="Privacy Policy"
       description="What memeBucket collects, stores, and uses to provide Discord media buckets."
-      updated="Jul 29, 2026"
+      updated="Dec 21, 2026"
     >
       <LegalSection title="Data We Collect">
         <LegalList>
@@ -49,9 +49,13 @@ export default function PrivacyPage() {
           automatically upload it to ImgBB (api.imgbb.com) to convert it into a hosted
           GIF. Image and GIF URLs may point to third-party hosts; loading or viewing
           them may contact those hosts. Those services have their own terms and privacy
-          policies. When you submit an X/Twitter post link, memeBucket requests X's
-          syndication API (cdn.syndication.twimg.com) to identify attached media, then
-          re-hosts it on Backblaze B2.
+          policies.
+        </p>
+        <p className="mt-3">
+          When you submit an X/Twitter or FixupX post link, memeBucket sends the public
+          post ID to FxEmbed&apos;s FxTwitter API (api.fxtwitter.com) to retrieve the
+          media URL, author, and post text. memeBucket may download and re-host the
+          media on Backblaze B2 as described below.
         </p>
         <p className="mt-3">
           memeBucket also supports <strong>Telegram Login</strong> as an authentication

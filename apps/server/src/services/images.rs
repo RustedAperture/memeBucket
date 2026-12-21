@@ -6,6 +6,7 @@ use url::Url;
 
 const METADATA_READ_LIMIT_BYTES: usize = 512 * 1024;
 const BLUESKY_API_BASE_URL: &str = "https://public.api.bsky.app/xrpc";
+const FXTWITTER_API_BASE_URL: &str = "https://api.fxtwitter.com/2/status";
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_HASHTAG_LEN: usize = 64;
 
@@ -95,13 +96,9 @@ pub async fn resolve_image_url(value: &str) -> Result<ResolvedImage, ImageUrlVal
         return Err(ImageUrlValidationError::KlipyPageUrlUnsupported);
     }
 
-    if let Some(status_id) = extract_twitter_status_id(value) {
-        let media = resolve_twitter_status(&status_id).await?;
-        return Ok(ResolvedImage {
-            url: media.url,
-            notes: media.notes,
-            tags: media.tags,
-        });
+    if let Some(post) = parse_twitter_post_ref(value) {
+        let api_url = format!("{FXTWITTER_API_BASE_URL}/{}", post.id);
+        return resolve_twitter_status(&api_url, post.selection).await;
     }
 
     if let Some(post_ref) = parse_bluesky_post_ref(value) {
@@ -184,23 +181,54 @@ fn normalize_tenor_url(url_str: &str) -> String {
     url_str.to_string()
 }
 
-fn extract_twitter_status_id(url_str: &str) -> Option<String> {
-    let url = Url::parse(url_str).ok()?;
-    let host = url.host_str()?;
+#[derive(Debug, PartialEq, Eq)]
+struct TwitterPostRef {
+    id: String,
+    selection: TwitterMediaSelection,
+}
 
-    if !matches!(host, "x.com" | "twitter.com" | "mobile.twitter.com") {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TwitterMediaSelection {
+    First,
+    Photo(usize),
+    Video(usize),
+}
+
+fn parse_twitter_post_ref(url_str: &str) -> Option<TwitterPostRef> {
+    let url = Url::parse(url_str).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.");
+
+    if !matches!(
+        host,
+        "x.com" | "twitter.com" | "mobile.twitter.com" | "fixupx.com" | "fxtwitter.com"
+    ) {
         return None;
     }
 
-    let segments: Vec<&str> = url.path_segments()?.collect();
-    let status_index = segments.iter().position(|segment| *segment == "status")?;
-    let id = segments.get(status_index + 1)?;
+    let mut segments = url.path_segments()?;
+    segments.find(|segment| *segment == "status")?;
+    let id = segments.next()?;
 
     if !id.chars().all(|c| c.is_ascii_digit()) || id.is_empty() {
         return None;
     }
 
-    Some(id.to_string())
+    let selection = match segments.next() {
+        Some(kind @ ("photo" | "video")) => {
+            let index = segments.next().unwrap_or("1").parse().unwrap_or_default();
+            if kind == "photo" {
+                TwitterMediaSelection::Photo(index)
+            } else {
+                TwitterMediaSelection::Video(index)
+            }
+        }
+        _ => TwitterMediaSelection::First,
+    };
+
+    Some(TwitterPostRef {
+        id: id.to_string(),
+        selection,
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -696,38 +724,44 @@ async fn resolve_oembed_photo_url(
 }
 
 #[derive(serde::Deserialize)]
-struct SyndicationPhoto {
+struct FxTwitterAttachment {
     url: String,
+    #[serde(rename = "type")]
+    kind: FxTwitterAttachmentKind,
 }
 
 #[derive(serde::Deserialize)]
-struct SyndicationVideoVariant {
-    bitrate: Option<u64>,
-    src: String,
+#[serde(rename_all = "lowercase")]
+enum FxTwitterAttachmentKind {
+    Photo,
+    Video,
+    Gif,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(serde::Deserialize)]
-struct SyndicationVideo {
-    variants: Vec<SyndicationVideoVariant>,
+struct FxTwitterMedia {
+    #[serde(default)]
+    all: Vec<FxTwitterAttachment>,
 }
 
 #[derive(serde::Deserialize)]
-struct SyndicationUser {
+struct FxTwitterAuthor {
     screen_name: String,
 }
 
 #[derive(serde::Deserialize)]
-struct SyndicationResponse {
-    photos: Vec<SyndicationPhoto>,
-    video: Option<SyndicationVideo>,
+struct FxTwitterPost {
+    media: Option<FxTwitterMedia>,
     text: Option<String>,
-    user: Option<SyndicationUser>,
+    author: Option<FxTwitterAuthor>,
 }
 
-struct TwitterMedia {
-    url: String,
-    notes: Option<String>,
-    tags: Vec<String>,
+#[derive(serde::Deserialize)]
+struct FxTwitterResponse {
+    code: u16,
+    status: FxTwitterPost,
 }
 
 fn format_twitter_notes(screen_name: &str, text: &str) -> String {
@@ -739,53 +773,61 @@ fn format_twitter_notes(screen_name: &str, text: &str) -> String {
     }
 }
 
-fn parse_syndication_response(body: &str) -> Result<TwitterMedia, ImageUrlValidationError> {
-    let response: SyndicationResponse =
-        serde_json::from_str(body).map_err(|_| ImageUrlValidationError::FetchFailed)?;
-
-    let url = if let Some(photo) = response.photos.first() {
-        photo.url.clone()
-    } else if let Some(video) = response.video
-        && let Some(best) = video
-            .variants
-            .into_iter()
-            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
-    {
-        best.src
-    } else {
-        return Err(ImageUrlValidationError::UnsupportedContentType);
-    };
-
-    let notes = response.user.map(|user| {
-        format_twitter_notes(&user.screen_name, response.text.as_deref().unwrap_or(""))
-    });
-    let tags = response
-        .text
-        .as_deref()
-        .map(extract_hashtags_from_text)
-        .unwrap_or_default();
-
-    Ok(TwitterMedia { url, notes, tags })
-}
-
-async fn resolve_twitter_status(id: &str) -> Result<TwitterMedia, ImageUrlValidationError> {
-    let api_url = format!(
-        "https://cdn.syndication.twimg.com/tweet-result?id={}&lang=en&token=memebucket",
-        id
-    );
-
-    resolve_twitter_status_from_api_url(&api_url).await
-}
-
-/// Split out from `resolve_twitter_status` so tests can point it at a local
-/// mock server instead of the real syndication endpoint.
-async fn resolve_twitter_status_from_api_url(
+async fn resolve_twitter_status(
     api_url: &str,
-) -> Result<TwitterMedia, ImageUrlValidationError> {
+    selection: TwitterMediaSelection,
+) -> Result<ResolvedImage, ImageUrlValidationError> {
     let response = fetch_success(api_url).await?;
     let body = read_limited_text(response).await?;
+    parse_fxtwitter_response(&body, selection)
+}
 
-    parse_syndication_response(&body)
+fn parse_fxtwitter_response(
+    body: &str,
+    selection: TwitterMediaSelection,
+) -> Result<ResolvedImage, ImageUrlValidationError> {
+    let response: FxTwitterResponse =
+        serde_json::from_str(body).map_err(|_| ImageUrlValidationError::FetchFailed)?;
+    if response.code != 200 {
+        return Err(ImageUrlValidationError::FetchFailed);
+    }
+
+    let post = response.status;
+    let media = post
+        .media
+        .ok_or(ImageUrlValidationError::UnsupportedContentType)?;
+    let attachment = match selection {
+        TwitterMediaSelection::First => media
+            .all
+            .iter()
+            .find(|attachment| !matches!(attachment.kind, FxTwitterAttachmentKind::Other)),
+        TwitterMediaSelection::Photo(index) => index
+            .checked_sub(1)
+            .and_then(|index| media.all.get(index))
+            .filter(|attachment| matches!(attachment.kind, FxTwitterAttachmentKind::Photo)),
+        TwitterMediaSelection::Video(index) => index
+            .checked_sub(1)
+            .and_then(|index| media.all.get(index))
+            .filter(|attachment| {
+                matches!(
+                    attachment.kind,
+                    FxTwitterAttachmentKind::Video | FxTwitterAttachmentKind::Gif
+                )
+            }),
+    }
+    .filter(|attachment| validate_http_url(&attachment.url))
+    .ok_or(ImageUrlValidationError::UnsupportedContentType)?;
+
+    let text = post.text.as_deref().unwrap_or("");
+    let notes = post
+        .author
+        .map(|author| format_twitter_notes(&author.screen_name, text));
+
+    Ok(ResolvedImage {
+        url: attachment.url.clone(),
+        notes,
+        tags: extract_hashtags_from_text(text),
+    })
 }
 
 fn find_oembed_url(page_url: &str, html: &str) -> Option<String> {
@@ -1179,60 +1221,61 @@ mod tests {
     }
 
     #[test]
-    fn extract_twitter_status_id_matches_x_com() {
-        assert_eq!(
-            extract_twitter_status_id(
-                "https://x.com/protogenElvis/status/2076683958096646274?s=20"
+    fn parse_twitter_post_ref_keeps_the_attachment_selection() {
+        use TwitterMediaSelection::{First, Photo, Video};
+
+        for (url, id, selection) in [
+            (
+                "https://x.com/yipthekobold/status/2135057716435673101/video/1?a=share&s=46",
+                "2135057716435673101",
+                Video(1),
             ),
-            Some("2076683958096646274".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_twitter_status_id_matches_twitter_com() {
-        assert_eq!(
-            extract_twitter_status_id(
-                "https://twitter.com/AriesArtistFIN/status/2076662019177021747"
+            (
+                "https://fixupx.com/yipthekobold/status/2135057716435673101",
+                "2135057716435673101",
+                First,
             ),
-            Some("2076662019177021747".to_string())
-        );
+            (
+                "https://fxtwitter.com/someuser/status/123456/video/2",
+                "123456",
+                Video(2),
+            ),
+            (
+                "https://twitter.com/someuser/status/123456",
+                "123456",
+                First,
+            ),
+            (
+                "https://mobile.twitter.com/someuser/status/123456",
+                "123456",
+                First,
+            ),
+            (
+                "https://x.com/someuser/status/123456/photo/2",
+                "123456",
+                Photo(2),
+            ),
+        ] {
+            assert_eq!(
+                parse_twitter_post_ref(url),
+                Some(TwitterPostRef {
+                    id: id.to_string(),
+                    selection
+                }),
+                "{url}",
+            );
+        }
     }
 
     #[test]
-    fn extract_twitter_status_id_matches_mobile_twitter_com() {
-        assert_eq!(
-            extract_twitter_status_id("https://mobile.twitter.com/someuser/status/123456"),
-            Some("123456".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_twitter_status_id_matches_with_trailing_photo_segment() {
-        assert_eq!(
-            extract_twitter_status_id("https://x.com/someuser/status/123456/photo/1"),
-            Some("123456".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_twitter_status_id_returns_none_for_non_status_path() {
-        assert_eq!(extract_twitter_status_id("https://x.com/someuser"), None);
-    }
-
-    #[test]
-    fn extract_twitter_status_id_returns_none_for_other_hosts() {
-        assert_eq!(
-            extract_twitter_status_id("https://example.com/someuser/status/123456"),
-            None
-        );
-    }
-
-    #[test]
-    fn extract_twitter_status_id_returns_none_for_non_numeric_id() {
-        assert_eq!(
-            extract_twitter_status_id("https://x.com/someuser/status/not-a-number"),
-            None
-        );
+    fn parse_twitter_post_ref_ignores_unrelated_urls() {
+        for url in [
+            "https://x.com/someuser",
+            "https://example.com/someuser/status/123456",
+            "https://x.com/someuser/status/not-a-number",
+        ] {
+            assert_eq!(parse_twitter_post_ref(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -1502,15 +1545,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_syndication_response_includes_text_hashtags() {
-        let body = r##"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null,"text":"#First #second #FIRST"}"##;
-
-        let result = parse_syndication_response(body).unwrap();
-
-        assert_eq!(result.tags, vec!["First", "second"]);
-    }
-
-    #[test]
     fn normalize_tenor_url_normalizes_media_host_variants() {
         assert_eq!(
             normalize_tenor_url("https://media1.tenor.com/m/AbCd/AAAAC/example.gif?foo=bar"),
@@ -1586,58 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_syndication_response_prefers_photos() {
-        let body =
-            r#"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.url, "https://pbs.twimg.com/media/abc.jpg:large");
-    }
-
-    #[test]
-    fn parse_syndication_response_picks_highest_bitrate_video_variant() {
-        let body = r#"{"photos":[],"video":{"variants":[
-            {"type":"video/mp4","bitrate":832000,"src":"https://video.twimg.com/med.mp4"},
-            {"type":"video/mp4","bitrate":2176000,"src":"https://video.twimg.com/high.mp4"},
-            {"type":"video/mp4","bitrate":256000,"src":"https://video.twimg.com/low.mp4"}
-        ]}}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.url, "https://video.twimg.com/high.mp4");
-    }
-
-    #[test]
-    fn parse_syndication_response_handles_gif_single_variant() {
-        let body = r#"{"photos":[],"video":{"variants":[
-            {"type":"video/mp4","bitrate":0,"src":"https://video.twimg.com/tweet_video/abc.mp4"}
-        ]}}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.url, "https://video.twimg.com/tweet_video/abc.mp4");
-    }
-
-    #[test]
-    fn parse_syndication_response_errors_on_no_media() {
-        let body = r#"{"photos":[],"video":null}"#;
-        let result = parse_syndication_response(body);
-        assert!(matches!(
-            result,
-            Err(ImageUrlValidationError::UnsupportedContentType)
-        ));
-    }
-
-    #[test]
-    fn parse_syndication_response_errors_on_malformed_json() {
-        let result = parse_syndication_response("not json");
-        assert!(matches!(result, Err(ImageUrlValidationError::FetchFailed)));
-    }
-
-    #[test]
-    fn format_twitter_notes_includes_handle_and_text() {
-        let result = format_twitter_notes("protogenElvis", "You know I've been thinking lately");
-        assert_eq!(result, "@protogenElvis: You know I've been thinking lately");
-    }
-
-    #[test]
     fn format_twitter_notes_falls_back_to_handle_only_when_text_is_empty() {
-        assert_eq!(format_twitter_notes("protogenElvis", ""), "@protogenElvis");
         assert_eq!(
             format_twitter_notes("protogenElvis", "   "),
             "@protogenElvis"
@@ -1645,64 +1628,113 @@ mod tests {
     }
 
     #[test]
-    fn parse_syndication_response_includes_notes_when_user_and_text_present() {
-        let body = r#"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null,"text":"You know I've been thinking lately","user":{"screen_name":"protogenElvis"}}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.url, "https://pbs.twimg.com/media/abc.jpg:large");
-        assert_eq!(
-            result.notes.as_deref(),
-            Some("@protogenElvis: You know I've been thinking lately")
-        );
+    fn parse_fxtwitter_response_keeps_post_media_order() {
+        use TwitterMediaSelection::{First, Photo, Video};
+
+        let body = r##"{"code":200,"status":{
+            "text":"#First #second #FIRST",
+            "author":{"screen_name":"artist"},
+            "media":{"all":[
+                {"type":"photo","url":"https://pbs.twimg.com/media/first.jpg"},
+                {"type":"video","url":"https://video.twimg.com/second.mp4?tag=14",
+                 "thumbnail_url":"https://pbs.twimg.com/media/preview.jpg"},
+                {"type":"gif","url":"https://video.twimg.com/third.mp4"}
+            ]}
+        }}"##;
+        for (selection, expected_url) in [
+            (First, "https://pbs.twimg.com/media/first.jpg"),
+            (Photo(1), "https://pbs.twimg.com/media/first.jpg"),
+            (Video(2), "https://video.twimg.com/second.mp4?tag=14"),
+            (Video(3), "https://video.twimg.com/third.mp4"),
+        ] {
+            let media = parse_fxtwitter_response(body, selection).unwrap();
+            assert_eq!(media.url, expected_url);
+            assert_eq!(
+                media.notes.as_deref(),
+                Some("@artist: #First #second #FIRST")
+            );
+            assert_eq!(media.tags, ["First", "second"]);
+        }
+        for selection in [Video(0), Video(1), Video(4), Photo(2)] {
+            assert!(
+                matches!(
+                    parse_fxtwitter_response(body, selection),
+                    Err(ImageUrlValidationError::UnsupportedContentType)
+                ),
+                "{selection:?}"
+            );
+        }
     }
 
     #[test]
-    fn parse_syndication_response_notes_falls_back_to_handle_only_when_text_empty() {
-        let body = r#"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null,"text":"","user":{"screen_name":"protogenElvis"}}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.notes.as_deref(), Some("@protogenElvis"));
-    }
+    fn parse_fxtwitter_response_reports_upstream_and_missing_media_errors() {
+        use ImageUrlValidationError::{FetchFailed, UnsupportedContentType};
 
-    #[test]
-    fn parse_syndication_response_notes_is_none_when_user_field_absent() {
-        let body =
-            r#"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null}"#;
-        let result = parse_syndication_response(body).unwrap();
-        assert_eq!(result.url, "https://pbs.twimg.com/media/abc.jpg:large");
-        assert_eq!(result.notes, None);
-    }
-
-    #[tokio::test]
-    async fn resolve_twitter_status_from_api_url_returns_photo_url_on_success() {
-        async fn ok_photo() -> Response {
+        for (body, error) in [
+            ("not json", FetchFailed),
+            (r#"{"code":404,"status":{}}"#, FetchFailed),
             (
-                [(header::CONTENT_TYPE, "application/json")],
-                r#"{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg:large"}],"video":null}"#,
-            )
-                .into_response()
+                r#"{"code":200,"status":{"text":"No attachments"}}"#,
+                UnsupportedContentType,
+            ),
+            (
+                r#"{"code":200,"status":{"media":{"all":[]}}}"#,
+                UnsupportedContentType,
+            ),
+        ] {
+            assert_eq!(
+                parse_fxtwitter_response(body, TwitterMediaSelection::First).unwrap_err(),
+                error,
+                "{body}",
+            );
         }
-        let app = Router::new().route("/tweet-result", get(ok_photo));
-        let (listener, address) = bind_mock_server().await;
-        serve_mock_server(listener, app);
-
-        let result = resolve_twitter_status_from_api_url(&format!("http://{address}/tweet-result"))
-            .await
-            .unwrap();
-
-        assert_eq!(result.url, "https://pbs.twimg.com/media/abc.jpg:large");
-        assert_eq!(result.notes, None);
     }
 
     #[tokio::test]
-    async fn resolve_twitter_status_from_api_url_returns_fetch_failed_on_404() {
-        async fn not_found() -> axum::http::StatusCode {
-            axum::http::StatusCode::NOT_FOUND
+    async fn resolve_twitter_status_returns_the_video_instead_of_its_thumbnail() {
+        let body = r##"{"code":200,"status":{
+            "text":"#kobold",
+            "author":{"screen_name":"YipTheKobold"},
+            "media":{"all":[{
+                "type":"video",
+                "url":"https://video.twimg.com/example.mp4?tag=14",
+                "thumbnail_url":"https://pbs.twimg.com/example.jpg"
+            }]}
+        }}"##;
+        let app = Router::new().route(
+            "/2/status/2135057716435673101",
+            get(move || async move { ([(header::CONTENT_TYPE, "application/json")], body) }),
+        );
+        let (listener, address) = bind_mock_server().await;
+        serve_mock_server(listener, app);
+        let api_url = format!("http://{address}/2/status/2135057716435673101");
+
+        for selection in [
+            TwitterMediaSelection::Video(1),
+            TwitterMediaSelection::First,
+        ] {
+            let result = resolve_twitter_status(&api_url, selection).await.unwrap();
+            assert_eq!(result.url, "https://video.twimg.com/example.mp4?tag=14");
+            assert!(crate::services::video_converter::is_video_url(&result.url));
+            assert_eq!(result.notes.as_deref(), Some("@YipTheKobold: #kobold"));
+            assert_eq!(result.tags, ["kobold"]);
         }
-        let app = Router::new().route("/tweet-result", get(not_found));
+    }
+
+    #[tokio::test]
+    async fn resolve_twitter_status_returns_fetch_failed_on_404() {
+        let app = Router::new().route(
+            "/2/status/123456",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+        );
         let (listener, address) = bind_mock_server().await;
         serve_mock_server(listener, app);
 
-        let result =
-            resolve_twitter_status_from_api_url(&format!("http://{address}/tweet-result")).await;
+        let result = resolve_twitter_status(
+            &format!("http://{address}/2/status/123456"),
+            TwitterMediaSelection::First,
+        )
+        .await;
 
         assert!(matches!(result, Err(ImageUrlValidationError::FetchFailed)));
     }

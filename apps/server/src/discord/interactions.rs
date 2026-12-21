@@ -720,7 +720,20 @@ async fn handle_bucket_add(
         return ephemeral_message("I could not find that bucket.");
     };
 
-    match images.create(user_id, bucket.id, &resolved.url).await {
+    let mut resolved_url = resolved.url;
+    if StorageService::is_twitter_media(&resolved_url)
+        && crate::services::video_converter::is_video_url(&resolved_url)
+        && let Some(storage) = state.storage()
+    {
+        match crate::services::video_converter::convert_and_upload_video(&resolved_url, storage)
+            .await
+        {
+            Ok(url) => resolved_url = url,
+            Err(_) => return ephemeral_message("I hit an error converting that video."),
+        }
+    }
+
+    match images.create(user_id, bucket.id, &resolved_url).await {
         Ok(image) => {
             if let Some(notes) = &resolved.notes {
                 let _ = images

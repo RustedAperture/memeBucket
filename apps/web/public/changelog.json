@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.2.11",
+    "date": "Dec 21, 2026",
+    "sections": [
+      {
+        "heading": "Fixed",
+        "items": [
+          "Fixed X and FixupX video imports so they save as animated WebP instead of failing or saving a still thumbnail."
+        ]
+      }
+    ]
+  },
+  {
     "version": "0.2.10",
     "date": "Jul 17, 2026",
     "sections": [
